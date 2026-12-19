@@ -1,24 +1,18 @@
 "use client";
 import { useEffect, useState } from "react";
 
+// One statistics window from the firmware. It is closed on a VSYNC edge, so the counts are
+// exact for that window:
+//   vs = handed + skip + lost      (lost = frames the camera never received)
+//   handed = sent + bad + failed/in flight
 type Esp = {
-  up: number;
-  cap: number;
-  inv: number;
-  err: number;
-  fps: number;
-  kbs: number;
-  send_ms: number;
-  drop: number;
-  // sent by the newer firmware only
-  wait?: number;
-  kb_frame?: number;
-  lag?: number;
-  wdrops?: number;
-  pdrops?: number;
-  heap?: number;
-  rssi?: number;
-  temp?: number;
+  vs?: number; // frames produced by the sensor
+  handed?: number; // received and passed to the sender
+  skip?: number; // received, dropped: sender still busy
+  sent?: number; // fully sent
+  bad?: number; // handed over, but not a complete JPEG
+  kb_frame?: number; // average size of sent frames, KB
+  ms?: number; // exact window length
 };
 type Sample = {
   seq: number;
@@ -28,27 +22,36 @@ type Sample = {
   mtx_cpu: number;
 };
 
+const lost = (e: Esp) =>
+  e.vs === undefined || e.handed === undefined || e.skip === undefined
+    ? undefined
+    : e.vs - e.handed - e.skip;
+
 const CARDS: {
   label: string;
   unit: string;
   get: (s: Sample) => number | undefined;
 }[] = [
-  { label: "Capture", unit: "fps", get: (s) => s.esp.cap },
-  { label: "Sent", unit: "fps", get: (s) => s.esp.fps },
-  { label: "Upload", unit: "KB/s", get: (s) => s.esp.kbs },
+  { label: "Sensor frames (VSYNC)", unit: "/window", get: (s) => s.esp.vs },
+  { label: "Handed to sender", unit: "/window", get: (s) => s.esp.handed },
+  { label: "Skipped (sender busy)", unit: "/window", get: (s) => s.esp.skip },
+  { label: "Lost by camera", unit: "/window", get: (s) => lost(s.esp) },
+  { label: "Sent", unit: "/window", get: (s) => s.esp.sent },
+  { label: "Bad JPEG", unit: "/window", get: (s) => s.esp.bad },
   { label: "Frame size", unit: "KB", get: (s) => s.esp.kb_frame },
-  { label: "Send wait", unit: "ms/frame", get: (s) => s.esp.send_ms },
-  { label: "Waiting for buffer", unit: "%", get: (s) => s.esp.wait },
-  { label: "Dropped", unit: "/s", get: (s) => s.esp.drop },
-  { label: "Scheduler lag", unit: "ms (max)", get: (s) => s.esp.lag },
-  { label: "Chip temperature", unit: "°C", get: (s) => s.esp.temp },
-  { label: "Wi-Fi signal", unit: "dBm", get: (s) => s.esp.rssi },
-  { label: "Free heap", unit: "KB", get: (s) => s.esp.heap },
+  {
+    label: "Upload",
+    unit: "KB/s",
+    get: (s) =>
+      s.esp.sent !== undefined && s.esp.kb_frame !== undefined && s.esp.ms
+        ? Math.round((s.esp.sent * s.esp.kb_frame * 1000) / s.esp.ms)
+        : undefined,
+  },
   { label: "Transcoder CPU", unit: "% of 1 core", get: (s) => s.ffmpeg_cpu },
 ];
 
 function Spark({ data }: { data: number[] }) {
-  // zero-based for normal counters; spans down to the minimum for negative values (dBm)
+  // zero-based for normal counters; spans down to the minimum for negative values
   const lo = Math.min(0, ...data);
   const hi = Math.max(lo + 1, ...data);
   const pts = data
@@ -142,12 +145,18 @@ export default function Stats() {
       </p>
     );
 
+  const e = last.esp;
+  const inFlight =
+    e.handed !== undefined && e.sent !== undefined && e.bad !== undefined
+      ? e.handed - e.sent - e.bad
+      : undefined;
+
   return (
     <section
       className={`mx-auto mt-4 w-full max-w-160 ${offline ? "opacity-50" : ""}`}
     >
       <h2 className="mb-2 text-sm font-medium">
-        ESP32-S3 + OV5640 FullHD {offline && "(offline)"}
+        ESP32-S3 + OV5640 {offline && "(offline)"}
       </h2>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         {CARDS.map((c) => {
@@ -166,10 +175,8 @@ export default function Stats() {
       </div>
 
       <p className="mt-1 text-xs text-muted-foreground">
-        Uptime {Math.floor(last.esp.up / 60)} min · bad frames {last.esp.inv} ·
-        capture errors {last.esp.err}
-        {last.esp.wdrops !== undefined && ` · Wi-Fi drops ${last.esp.wdrops}`}
-        {last.esp.pdrops !== undefined && ` · push drops ${last.esp.pdrops}`}
+        Window {e.ms ?? "?"} ms (closed on VSYNC)
+        {inFlight !== undefined && ` · in flight / failed ${inFlight}`}
       </p>
     </section>
   );
